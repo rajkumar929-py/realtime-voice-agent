@@ -4,8 +4,10 @@ uvicorn[standard]>=0.29
 numpy>=1.24
 onnxruntime>=1.17
 
+# Phase 2 — vision: decode/downscale camera frames
+pillow>=10
+
 # We'll add these as we reach the phases that need them:
-#   Phase 1  ASR:    useful-moonshine-onnx   (CPU) / faster-whisper (GPU)
-#   Phase 2  vision: pillow
+#   Phase 1/3  ASR:  useful-moonshine-onnx   (CPU) / faster-whisper (GPU)
 #   Phase 3  TTS:    piper-tts               (CPU) / kokoro-onnx     (GPU)
 #   Phase 3  LLM:    httpx                   (talk to an OpenAI-compatible VLM server)

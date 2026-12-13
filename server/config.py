@@ -53,6 +53,27 @@ class VADConfig:
 
 
 @dataclass
+class VisionConfig:
+    """Phase 2: which camera frames the model gets to see. Every field is a dial on the
+    'compute saved vs. information kept' trade-off."""
+    # --- change detection, on a 28x21 grid of colour cells (see vision.py) ---
+    cell_thresh: float = 0.6     # per-cell difference (normalised) that counts as changed
+    shift_radius: int = 1        # tolerate a shift of up to 1 cell (~16 px): head sway, shake
+    change_frac: float = 0.012   # >= 1.2% of cells changed vs the last keyframe = scene changed
+    still_frac: float = 0.006    # consecutive frames differing less than this = scene is still
+    settle_frames: int = 2       # still frames required before we commit a keyframe
+    revert_frames: int = 2       # frames back at the last keyframe = transient, drop it
+    max_settle_ms: int = 1500    # if it never settles, commit the sharpest changed frame
+    max_keyframes: int = 8       # ring buffer size
+    # --- query-time selection ---
+    policy: str = "keyframes"    # keyframes | latest (baseline: only the current frame)
+    token_budget: int = 600      # visual tokens per turn (a 448x336 frame ~ 194 tokens)
+    context_width: int = 224     # older keyframes downscaled to this width (~50 tokens)
+    context_window_ms: int = 15_000   # how far back scene history is offered
+    max_frame_age_ms: int = 2000      # a "current" frame older than this is stale
+
+
+@dataclass
 class ServerConfig:
     host: str = "0.0.0.0"
     port: int = 8000
@@ -62,6 +83,7 @@ class ServerConfig:
     video_queue_frames: int = 4
     max_message_bytes: int = 2 * 1024 * 1024
     vad: VADConfig = field(default_factory=VADConfig)
+    vision: VisionConfig = field(default_factory=VisionConfig)
 
 
 def _coerce(current, raw: str):
