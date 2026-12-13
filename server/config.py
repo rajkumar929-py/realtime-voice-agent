@@ -74,6 +74,47 @@ class VisionConfig:
 
 
 @dataclass
+class ASRConfig:
+    """Phase 3: speech -> text."""
+    backend: str = "moonshine"   # moonshine (CPU, scales with audio length) | whisper (GPU)
+    model: str = ""              # empty = the backend's default model
+    device: str = "cuda"         # whisper only
+    device_index: int = 0        # which GPU (on a 2xT4 box, speech goes on GPU 1)
+
+
+@dataclass
+class LLMConfig:
+    """Phase 3: the vision-language 'brain'."""
+    backend: str = "mock"        # mock (CPU/dev) | openai (any OpenAI-compatible server, e.g. vLLM)
+    base_url: str = "http://localhost:8001"
+    model: str = "Qwen/Qwen2.5-VL-3B-Instruct"
+    api_key: str = "none"
+    max_tokens: int = 120
+    temperature: float = 0.3
+    history_turns: int = 6       # past user+assistant exchanges kept in context
+    # The mock stands in for a T4 serving a 3B VLM, so laptop timings are realistic:
+    mock_ttft_ms: float = 200    # time to first token
+    mock_tokens_per_s: float = 40
+
+
+@dataclass
+class TTSConfig:
+    """Phase 3: text -> audio."""
+    backend: str = "piper"       # piper (CPU, ~10x real time) | kokoro (nicer, needs GPU)
+    piper_model: str = str(ROOT / "models" / "en_US-lessac-medium.onnx")
+    kokoro_model: str = str(ROOT / "models" / "kokoro-v1.0.onnx")
+    kokoro_voices: str = str(ROOT / "models" / "voices-v1.0.bin")
+    voice: str = "af_heart"      # kokoro only
+    device: str = "cpu"          # kokoro only: cpu | cuda
+    device_index: int = 0
+    out_frame_ms: int = 100      # size of each AUDIO_OUT packet sent to the browser
+    # Words allowed in the very first spoken chunk: smaller = first audio out sooner
+    # (shorter decode + synth), at the cost of a slightly choppier opening. The main
+    # TTFAB lever on the TTS side.
+    first_clause_max_words: int = 4
+
+
+@dataclass
 class ServerConfig:
     host: str = "0.0.0.0"
     port: int = 8000
@@ -84,6 +125,9 @@ class ServerConfig:
     max_message_bytes: int = 2 * 1024 * 1024
     vad: VADConfig = field(default_factory=VADConfig)
     vision: VisionConfig = field(default_factory=VisionConfig)
+    asr: ASRConfig = field(default_factory=ASRConfig)
+    llm: LLMConfig = field(default_factory=LLMConfig)
+    tts: TTSConfig = field(default_factory=TTSConfig)
 
 
 def _coerce(current, raw: str):
