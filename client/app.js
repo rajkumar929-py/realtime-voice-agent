@@ -187,6 +187,7 @@ function onMessage(m) {
       }
       const pct = m.seen ? (100 * m.kept / m.seen).toFixed(1) : "0";
       ui.setStat("keyframes kept", `${m.kept} of ${m.seen} frames (${pct}%)`);
+      ui.log("", `keyframe #${m.seq} (${m.reason}) — kept ${m.kept} of ${m.seen}`);
       break;
     }
     case "pong": {
