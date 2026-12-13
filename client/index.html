@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Realtime Voice Agent — Phase 1</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <h1>Realtime Voice Agent</h1>
+    <span id="conn" class="pill off">disconnected</span>
+  </header>
+
+  <main>
+    <section class="stage">
+      <div class="video-wrap">
+        <video id="preview" autoplay muted playsinline></video>
+        <div id="speaking" class="speaking">listening</div>
+      </div>
+
+      <h2>Voice activity <small>(live speech probability from the server)</small></h2>
+      <div class="meter">
+        <div id="meter-bar"></div>
+        <div class="thr" title="speech-enter threshold (0.5)"></div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="controls">
+        <button id="start">Start</button>
+        <button id="stop" disabled>Stop</button>
+        <label>Video fps <input id="fps" type="number" min="0" max="15" value="4"></label>
+      </div>
+
+      <h2>Pipeline <small>(transport health)</small></h2>
+      <dl id="stats" class="stats"></dl>
+
+      <h2>Events</h2>
+      <ol id="log" class="log"></ol>
+    </section>
+  </main>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

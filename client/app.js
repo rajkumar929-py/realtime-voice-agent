@@ -1,0 +1,216 @@
+// Browser client (Phase 1): stream mic + webcam to the server over one WebSocket,
+// and visualize what the server's VAD reports back. Binary wire format: see
+// server/protocol.py. Later phases add playback, transcripts and barge-in here.
+
+const Kind = { AUDIO_IN: 1, VIDEO_IN: 2, AUDIO_OUT: 3 };
+const HEADER = 13;
+const VIDEO_WIDTH = 448;                     // downscale width; we never ship more pixels than needed
+const VIDEO_BACKPRESSURE_BYTES = 256 * 1024; // if the socket backs up, skip VIDEO (never audio)
+
+const $ = (id) => document.getElementById(id);
+
+// --------------------------------------------------------------------- transport
+// Owns the WebSocket: JSON for control, binary for media, auto-reconnect with backoff.
+class Transport {
+  constructor(url, handlers) {
+    this.url = url;
+    this.handlers = handlers;
+    this.ws = null;
+    this.seq = {};        // per-kind outgoing sequence counters
+    this.retry = 0;
+    this.wanted = false;  // did the user ask to be connected? (drives reconnect)
+  }
+
+  open() {
+    this.wanted = true;
+    this.handlers.status("wait", "connecting");
+    const ws = new WebSocket(this.url);
+    ws.binaryType = "arraybuffer";
+    ws.onopen = () => {
+      this.retry = 0;
+      this.seq = {};
+      this.send({ type: "hello" });            // ask the server to introduce itself
+      this.handlers.status("on", "connected");
+    };
+    ws.onmessage = (e) => {
+      if (typeof e.data === "string") this.handlers.message(JSON.parse(e.data));
+      // (binary frames from the server are AUDIO_OUT — ignored until Phase 3.)
+    };
+    ws.onclose = () => {
+      this.handlers.status("off", "disconnected");
+      if (!this.wanted) return;
+      const delay = Math.min(5000, 250 * 2 ** this.retry++); // exponential backoff
+      this.handlers.status("wait", `reconnecting in ${delay} ms`);
+      setTimeout(() => this.wanted && this.open(), delay);
+    };
+    this.ws = ws;
+  }
+
+  close() { this.wanted = false; this.ws?.close(); }
+  get ready() { return this.ws?.readyState === WebSocket.OPEN; }
+  send(obj) { if (this.ready) this.ws.send(JSON.stringify(obj)); }
+
+  // Frame a binary packet: [kind:u8][seq:u32 LE][client_ts:f64 LE][payload]. Must
+  // match server/protocol.py byte-for-byte. Returns the seq, or -1 if not connected.
+  sendPacket(kind, payload) {
+    if (!this.ready) return -1;
+    const seq = (this.seq[kind] = (this.seq[kind] ?? -1) + 1);
+    const buf = new Uint8Array(HEADER + payload.byteLength);
+    const dv = new DataView(buf.buffer);
+    dv.setUint8(0, kind);
+    dv.setUint32(1, seq >>> 0, true);          // little-endian
+    dv.setFloat64(5, performance.now(), true); // when we sent it -> server measures latency
+    buf.set(new Uint8Array(payload), HEADER);
+    this.ws.send(buf);
+    return seq;
+  }
+}
+
+// --------------------------------------------------------------------- capture
+// Mic -> 16 kHz int16 frames (via the worklet); webcam -> periodic JPEG frames.
+class Capture {
+  constructor(transport) {
+    this.t = transport;
+    this.stream = null;
+    this.ctx = null;
+    this.videoTimer = null;
+    this.canvas = document.createElement("canvas");
+  }
+
+  async start(videoEl, fps) {
+    this.stream = await navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 15 } },
+    });
+    videoEl.srcObject = this.stream;
+
+    // Prefer a 16 kHz context so the worklet can skip resampling; fall back if refused.
+    try { this.ctx = new AudioContext({ sampleRate: 16000, latencyHint: "interactive" }); }
+    catch { this.ctx = new AudioContext({ latencyHint: "interactive" }); }
+    await this.ctx.audioWorklet.addModule("capture-worklet.js");
+    const src = this.ctx.createMediaStreamSource(this.stream);
+    const node = new AudioWorkletNode(this.ctx, "capture-processor");
+    node.port.onmessage = (e) => this.t.sendPacket(Kind.AUDIO_IN, e.data);
+    src.connect(node); // deliberately NOT connected to destination: never play the mic back
+
+    this.setFps(videoEl, fps);
+    return this.ctx.sampleRate;
+  }
+
+  setFps(videoEl, fps) {
+    clearInterval(this.videoTimer);
+    if (!this.stream || fps <= 0) return;
+    this.videoTimer = setInterval(() => this.grabFrame(videoEl), 1000 / fps);
+  }
+
+  grabFrame(videoEl) {
+    if (!this.t.ready || !videoEl.videoWidth) return;
+    if (this.t.ws.bufferedAmount > VIDEO_BACKPRESSURE_BYTES) return; // let audio win the pipe
+    const scale = VIDEO_WIDTH / videoEl.videoWidth;
+    this.canvas.width = VIDEO_WIDTH;
+    this.canvas.height = Math.round(videoEl.videoHeight * scale);
+    this.canvas.getContext("2d").drawImage(videoEl, 0, 0, this.canvas.width, this.canvas.height);
+    this.canvas.toBlob(async (blob) => {
+      if (blob) this.t.sendPacket(Kind.VIDEO_IN, await blob.arrayBuffer());
+    }, "image/jpeg", 0.7);
+  }
+
+  stop() {
+    clearInterval(this.videoTimer);
+    this.stream?.getTracks().forEach((tr) => tr.stop());
+    this.ctx?.close();
+    this.stream = this.ctx = null;
+  }
+}
+
+// --------------------------------------------------------------------- UI
+const ui = {
+  status(cls, text) { $("conn").className = `pill ${cls}`; $("conn").textContent = text; },
+  stats: {},
+  setStat(k, v) {
+    this.stats[k] = v;
+    $("stats").innerHTML = Object.entries(this.stats)
+      .map(([key, val]) => `<dt>${key}</dt><dd>${val}</dd>`).join("");
+  },
+  log(cls, text) {
+    const li = document.createElement("li");
+    li.className = cls;
+    li.textContent = `${new Date().toLocaleTimeString()}  ${text}`;
+    $("log").prepend(li);
+    while ($("log").children.length > 200) $("log").lastChild.remove();
+  },
+  speaking(on) {
+    $("speaking").className = on ? "speaking on" : "speaking";
+    $("speaking").textContent = on ? "speech detected" : "listening";
+    $("meter-bar").className = on ? "on" : "";
+  },
+};
+
+function onMessage(m) {
+  switch (m.type) {
+    case "ready":
+      ui.log("", `session ${m.session} ready (${m.sample_rate} Hz, ${m.frame_samples}-sample frames)`);
+      break;
+    case "vad_level":
+      $("meter-bar").style.width = `${Math.round(m.p * 100)}%`;
+      ui.speaking(m.speech);
+      break;
+    case "speech_start":
+      ui.speaking(true);
+      ui.log("start", `speech_start @${m.stream_ms} ms (decided +${m.detection_delay_ms} ms, ` +
+        `round trip ${(performance.now() - m.frame_client_ts).toFixed(0)} ms)`);
+      break;
+    case "speech_end":
+      ui.speaking(false);
+      ui.log("end", `speech_end @${m.stream_ms} ms, utterance ${(m.utterance_ms / 1000).toFixed(2)} s, ` +
+        `endpoint delay ${m.detection_delay_ms} ms${m.forced ? " (forced)" : ""}`);
+      break;
+    case "pong": {
+      const rtt = performance.now() - m.t;
+      ui.setStat("round trip", `${rtt.toFixed(0)} ms`);
+      break;
+    }
+    case "stats":
+      ui.setStat("audio frames/s", `${m.audio_fps} (realtime ${m.audio_realtime_fps})`);
+      ui.setStat("video frames/s", m.video_fps);
+      ui.setStat("server audio queue", m.audio_queue);
+      ui.setStat("vad infer (avg)", `${m.vad_infer_ms} ms`);
+      ui.setStat("gaps / gap frames", `${m.audio_gaps} / ${m.audio_gap_frames}`);
+      ui.setStat("audio backpressure", m.audio_backpressure);
+      ui.setStat("dropped video", m.video_dropped);
+      ui.setStat("utterances", m.utterances);
+      break;
+  }
+}
+
+// --------------------------------------------------------------------- wiring
+const wsUrl = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`;
+const transport = new Transport(wsUrl, { status: ui.status, message: onMessage });
+const capture = new Capture(transport);
+let pingTimer = null;
+
+$("start").onclick = async () => {
+  $("start").disabled = true;
+  try {
+    transport.open();
+    const rate = await capture.start($("preview"), Number($("fps").value));
+    ui.setStat("mic context rate", `${rate} Hz`);
+    pingTimer = setInterval(() => transport.send({ type: "ping", t: performance.now() }), 2000);
+    $("stop").disabled = false;
+  } catch (e) {
+    ui.log("", `error: ${e.message}`);
+    transport.close();
+    $("start").disabled = false;
+  }
+};
+
+$("stop").onclick = () => {
+  clearInterval(pingTimer);
+  capture.stop();
+  transport.close();
+  ui.speaking(false);
+  $("stop").disabled = true;
+  $("start").disabled = false;
+};
+
+$("fps").onchange = () => capture.setFps($("preview"), Number($("fps").value));
