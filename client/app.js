@@ -75,7 +75,10 @@ class Capture {
     this.ctx = null;
     this.videoTimer = null;
     this.canvas = document.createElement("canvas");
+    this.sent = new Map(); // video seq -> object URL, so we can display the frames the server keeps
   }
+
+  frameUrl(seq) { return this.sent.get(seq); }
 
   async start(videoEl, fps) {
     this.stream = await navigator.mediaDevices.getUserMedia({
@@ -111,7 +114,16 @@ class Capture {
     this.canvas.height = Math.round(videoEl.videoHeight * scale);
     this.canvas.getContext("2d").drawImage(videoEl, 0, 0, this.canvas.width, this.canvas.height);
     this.canvas.toBlob(async (blob) => {
-      if (blob) this.t.sendPacket(Kind.VIDEO_IN, await blob.arrayBuffer());
+      if (!blob) return;
+      const seq = this.t.sendPacket(Kind.VIDEO_IN, await blob.arrayBuffer());
+      if (seq < 0) return;
+      if (seq === 0) this.sent.clear();                 // reconnected: seq restarted
+      this.sent.set(seq, URL.createObjectURL(blob));
+      while (this.sent.size > 160) {                     // keep ~40 s of frames
+        const [old, url] = this.sent.entries().next().value;
+        URL.revokeObjectURL(url);
+        this.sent.delete(old);
+      }
     }, "image/jpeg", 0.7);
   }
 
@@ -165,6 +177,18 @@ function onMessage(m) {
       ui.log("end", `speech_end @${m.stream_ms} ms, utterance ${(m.utterance_ms / 1000).toFixed(2)} s, ` +
         `endpoint delay ${m.detection_delay_ms} ms${m.forced ? " (forced)" : ""}`);
       break;
+    case "keyframe": {
+      const url = capture.frameUrl(m.seq);
+      if (url) {
+        const fig = document.createElement("figure");
+        fig.innerHTML = `<img src="${url}"><figcaption>#${m.seq} ${m.reason}</figcaption>`;
+        $("keyframes").prepend(fig);
+        while ($("keyframes").children.length > 8) $("keyframes").lastChild.remove();
+      }
+      const pct = m.seen ? (100 * m.kept / m.seen).toFixed(1) : "0";
+      ui.setStat("keyframes kept", `${m.kept} of ${m.seen} frames (${pct}%)`);
+      break;
+    }
     case "pong": {
       const rtt = performance.now() - m.t;
       ui.setStat("round trip", `${rtt.toFixed(0)} ms`);

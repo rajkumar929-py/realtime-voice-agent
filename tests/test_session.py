@@ -81,3 +81,36 @@ def test_session_handshake_and_speech_event():
     types = ws.json_types()
     assert "ready" in types, "server never answered the hello handshake"
     assert "speech_start" in types, f"no speech detected; saw {types}"
+
+
+def test_session_emits_keyframe_for_video():
+    """Send webcam frames as VIDEO_IN packets; the first frame must become a keyframe,
+    exercising receiver -> video_q -> video_worker -> analyze -> selector -> JSON."""
+    import io
+    from PIL import Image
+
+    def jpeg(color):
+        buf = io.BytesIO()
+        Image.new("RGB", (448, 336), color).save(buf, "JPEG", quality=80)
+        return buf.getvalue()
+
+    async def run():
+        inbound = [{"type": "websocket.receive", "text": json.dumps({"type": "hello"})}]
+        for seq, color in enumerate([(30, 30, 30), (200, 40, 40)]):
+            inbound.append({"type": "websocket.receive",
+                            "bytes": encode(Kind.VIDEO_IN, seq, 0.0, jpeg(color))})
+        ws = FakeWS(inbound)
+        session = Session(ws, ServerConfig())
+        task = asyncio.create_task(session.run())
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 10
+        while loop.time() < deadline:
+            await asyncio.sleep(0.05)
+            if "keyframe" in ws.json_types():
+                break
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        return ws
+
+    ws = asyncio.run(run())
+    assert "keyframe" in ws.json_types(), f"no keyframe emitted; saw {ws.json_types()}"

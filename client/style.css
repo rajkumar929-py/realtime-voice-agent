@@ -70,6 +70,11 @@ video { width: 100%; display: block; aspect-ratio: 4 / 3; object-fit: cover; }
 #meter-bar.on { background: var(--green); }
 .meter .thr { position: absolute; top: 0; bottom: 0; left: 50%; width: 2px; background: var(--red); }
 
+.keyframes { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.keyframes figure { margin: 0; width: calc(25% - 0.4rem); }
+.keyframes img { width: 100%; border-radius: 6px; display: block; border: 1px solid var(--line); }
+.keyframes figcaption { font-size: 0.7rem; color: var(--muted); margin-top: 0.15rem; }
+
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 1rem 1.2rem; }
 
 .controls { display: flex; flex-wrap: wrap; gap: 0.6rem; align-items: center; }

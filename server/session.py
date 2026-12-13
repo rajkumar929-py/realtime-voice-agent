@@ -23,6 +23,7 @@ import asyncio
 import json
 import logging
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import numpy as np
@@ -32,6 +33,7 @@ from .config import FRAME_MS, FRAME_SAMPLES, SAMPLE_RATE, ServerConfig
 from .events import EventBus, now_ms
 from .protocol import Kind, Packet, ProtocolError, decode
 from .vad import EventType, StreamingVAD
+from .vision import Frame, FrameSelector, KeyframeBuffer, analyze
 
 log = logging.getLogger("session")
 
@@ -40,6 +42,9 @@ CLIENT_EVENTS = ("speech_start", "speech_end", "vad_level")
 AUDIO_FRAME_BYTES = FRAME_SAMPLES * 2          # int16 => 2 bytes/sample
 MAX_GAP_FILL_FRAMES = 32                        # ~1 s; a bigger gap = treat as a restart
 LEVEL_EVERY_FRAMES = 3                          # ~10 Hz level-meter updates to the client
+# Frame analysis is a few ms of CPU: keep it off the event loop (which runs the VAD).
+# One thread is plenty at a few frames/second, and it serialises analyze + keyframes.add.
+VISION_EXECUTOR = ThreadPoolExecutor(1, thread_name_prefix="vision")
 
 
 @dataclass(slots=True)
@@ -63,7 +68,10 @@ class Session:
         # The ONE place anything is written to the socket from (str = JSON, bytes = binary).
         self._send_q: asyncio.Queue[str | bytes] = asyncio.Queue()
         self._next_seq: dict[Kind, int] = {}
-        self.latest_video_bytes = 0
+        # Phase 2 vision: analyse frames, select keyframes, keep a budget-aware buffer.
+        self.selector = FrameSelector(cfg.vision)
+        self.keyframes = KeyframeBuffer(cfg.vision)
+        self.latest_frame: Frame | None = None   # the most recent analysed frame
         self.stats = {k: 0 for k in (
             "audio_frames", "video_frames", "audio_gaps", "audio_gap_frames",
             "audio_backpressure", "video_dropped", "protocol_errors", "utterances")}
@@ -200,11 +208,29 @@ class Session:
                                  forced=ev.forced, audio=ev.audio)
 
     async def _video_worker(self) -> None:
-        """Phase 1 just proves video ingestion works (receive, lossy-drop, track latest).
-        Phase 2 replaces the body with real frame analysis + keyframe selection."""
+        """Analyse each webcam frame and feed the keyframe selector. When a keyframe is
+        committed, buffer it and tell the browser which frame was chosen (and why)."""
+        loop = asyncio.get_running_loop()
         while True:
             item = await self.video_q.get()
-            self.latest_video_bytes = len(item.packet.payload)
+            jpeg = item.packet.payload
+            try:
+                # analyze() does JPEG decode + grid: a few ms, so run it on the vision thread.
+                features = await loop.run_in_executor(VISION_EXECUTOR, analyze, jpeg)
+            except Exception as e:                 # a corrupt JPEG: count it, keep going
+                self.stats["protocol_errors"] += 1
+                log.warning("[%s] bad video frame: %s", self.id, e)
+                continue
+            frame = Frame(item.packet.seq, item.arrived, jpeg, features)
+            self.latest_frame = frame
+            kf = self.selector.push(frame)
+            if kf is None:
+                continue
+            await loop.run_in_executor(VISION_EXECUTOR, self.keyframes.add, kf)  # downscales
+            self.send_json(type="keyframe", seq=kf.frame.seq, reason=kf.reason,
+                           score=round(kf.score, 3),
+                           kept=self.selector.stats["keyframes"],
+                           seen=self.selector.stats["frames"])
 
     async def _forwarder(self) -> None:
         while True:
