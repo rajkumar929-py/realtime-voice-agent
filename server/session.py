@@ -29,11 +29,14 @@ from dataclasses import dataclass
 import numpy as np
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
+from .agent import Agent, Models
 from .config import FRAME_MS, FRAME_SAMPLES, SAMPLE_RATE, ServerConfig
 from .events import EventBus, now_ms
+from .metrics import METRICS, Metrics
+from .outbox import Outbox
 from .protocol import Kind, Packet, ProtocolError, decode
 from .vad import EventType, StreamingVAD
-from .vision import Frame, FrameSelector, KeyframeBuffer, analyze
+from .vision import Frame, FrameSelector, KeyframeBuffer, VisualContext, analyze
 
 log = logging.getLogger("session")
 
@@ -55,23 +58,29 @@ class Inbound:
 
 
 class Session:
-    def __init__(self, ws: WebSocket, cfg: ServerConfig):
+    def __init__(self, ws: WebSocket, cfg: ServerConfig, models: Models | None = None,
+                 metrics: Metrics = METRICS):
         self.id = uuid.uuid4().hex[:8]
         self.ws = ws
         self.cfg = cfg
+        self.models = models
+        self.metrics = metrics
         self.bus = EventBus()
         # Subscribe *before* any task runs, so no early event is published to nobody.
         self._client_events = self.bus.subscribe(*CLIENT_EVENTS, maxsize=64)
         self.vad = StreamingVAD(cfg.vad)
         self.audio_q: asyncio.Queue[Inbound] = asyncio.Queue(cfg.audio_queue_frames)
         self.video_q: asyncio.Queue[Inbound] = asyncio.Queue(cfg.video_queue_frames)
-        # The ONE place anything is written to the socket from (str = JSON, bytes = binary).
-        self._send_q: asyncio.Queue[str | bytes] = asyncio.Queue()
+        # The ONE place anything is written to the socket from: control (JSON) + paced audio.
+        self.outbox = Outbox()
         self._next_seq: dict[Kind, int] = {}
         # Phase 2 vision: analyse frames, select keyframes, keep a budget-aware buffer.
         self.selector = FrameSelector(cfg.vision)
         self.keyframes = KeyframeBuffer(cfg.vision)
         self.latest_frame: Frame | None = None   # the most recent analysed frame
+        # Phase 3 agent: present only when models are loaded (absent in transport-only mode).
+        self.agent = Agent(cfg, models, self.bus, metrics, self.outbox,
+                           self._images_for_model) if models else None
         self.stats = {k: 0 for k in (
             "audio_frames", "video_frames", "audio_gaps", "audio_gap_frames",
             "audio_backpressure", "video_dropped", "protocol_errors", "utterances")}
@@ -79,8 +88,10 @@ class Session:
     # ---------------------------------------------------------------- lifecycle
     async def run(self) -> None:
         log.info("[%s] connected", self.id)
-        coros = (self._receiver(), self._vad_worker(), self._video_worker(),
-                 self._forwarder(), self._sender(), self._stats_ticker())
+        coros = [self._receiver(), self._vad_worker(), self._video_worker(),
+                 self._forwarder(), self._sender(), self._stats_ticker()]
+        if self.agent:
+            coros.append(self.agent.run())
         tasks = [asyncio.create_task(c, name=f"{self.id}:{c.__name__}") for c in coros]
         try:
             # When any task finishes (usually the receiver, on disconnect), tear down.
@@ -96,7 +107,13 @@ class Session:
             log.info("[%s] closed %s", self.id, self.stats)
 
     def send_json(self, **msg) -> None:
-        self._send_q.put_nowait(json.dumps(msg))
+        self.outbox.put_json(json.dumps(msg))
+
+    async def _images_for_model(self, speech_start: float | None) -> VisualContext:
+        """Pick the keyframes for a turn, on the vision thread (off the event loop and
+        serialised with keyframes.add)."""
+        return await asyncio.get_running_loop().run_in_executor(
+            VISION_EXECUTOR, self.keyframes.select, now_ms(), self.latest_frame, speech_start)
 
     # ---------------------------------------------------------------- receive side
     async def _receiver(self) -> None:
@@ -169,7 +186,8 @@ class Session:
             return
         if kind == "hello":
             self.send_json(type="ready", session=self.id,
-                           sample_rate=SAMPLE_RATE, frame_samples=FRAME_SAMPLES)
+                           sample_rate=SAMPLE_RATE, frame_samples=FRAME_SAMPLES,
+                           models=self.models.describe() if self.models else None)
         elif kind == "ping":
             self.send_json(type="pong", t=msg.get("t"), server_t=now_ms())
         elif kind == "reset":
@@ -243,7 +261,7 @@ class Session:
         """The single writer. Everything outbound funnels through here, so we never
         interleave two concurrent writes on one WebSocket."""
         while True:
-            msg = await self._send_q.get()
+            msg = await self.outbox.get()
             if isinstance(msg, bytes):
                 await self.ws.send_bytes(msg)
             else:

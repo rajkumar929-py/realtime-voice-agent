@@ -240,6 +240,14 @@ class VisualContext:
     def tokens(self) -> int:
         return sum(i.tokens for i in self.images)
 
+    def describe(self, now: float) -> str:
+        """One line for the prompt so the model knows when each image was taken."""
+        if not self.images:
+            return "(No camera image available.)"
+        ages = ["live view now" if i.role == "current" else f"{(now - i.t) / 1000:.0f} s ago"
+                for i in self.images]
+        return f"(Camera images in time order, taken: {', '.join(ages)}.)"
+
 
 class KeyframeBuffer:
     """Holds recent keyframes and builds the per-question image set within a budget."""
