@@ -3,6 +3,9 @@ __pycache__/
 .pytest_cache/
 *.pyc
 # Large binary assets live outside git (reused from ../asr via symlink).
+# Bare names (no slash) so the symlinks themselves are ignored too.
+/models
+/data
 models/
 data/
 recordings/
