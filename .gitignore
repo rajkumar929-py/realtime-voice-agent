@@ -10,3 +10,5 @@ models/
 data/
 recordings/
 results/
+# Local learning material (illustrated companion) — kept out of the published repo.
+docs/
