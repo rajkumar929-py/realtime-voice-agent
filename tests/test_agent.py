@@ -136,3 +136,109 @@ def test_speculation_at_a_pause_is_committed_when_the_user_stops():
     # The committed turn's transcript came from the pause chunk.
     final = next(j for j in jsons if j["type"] == "transcript_final")
     assert final["text"] == "what colour is this"
+
+
+def test_barge_in_pauses_then_flushes_the_reply():
+    """While a reply is playing, SPEECH_ONSET pauses playback and SPEECH_START flushes it."""
+    async def run():
+        bus = EventBus()
+        metrics = Metrics()
+        out = Outbox(lead_ms=0)
+
+        async def get_images(_):
+            return VisualContext([])
+
+        models = FakeModels()
+        models.vlm = MockVLM(ttft_ms=50, tokens_per_s=20)   # slow, so the reply is still going
+        agent = Agent(ServerConfig(), models, bus, metrics, out, get_images)
+        at = asyncio.create_task(agent.run())
+        sent: list = []
+        async def drain():
+            while True:
+                sent.append(await out.get())
+        dt = asyncio.create_task(drain())
+
+        loop = asyncio.get_running_loop()
+        async def until(pred, timeout=5.0):
+            end = loop.time() + timeout
+            while loop.time() < end:
+                if pred():
+                    return True
+                await asyncio.sleep(0.01)
+            return False
+        def jtypes():
+            return [json.loads(m)["type"] for m in sent if isinstance(m, str)]
+
+        # Start a turn and wait until its audio is flowing.
+        bus.publish("speech_start", **_common(detection_delay_ms=64.0))
+        bus.publish("speech_end", **_common(utterance_ms=1000.0, forced=False,
+                                            audio=np.zeros(16_000, dtype=np.int16),
+                                            chunk=np.zeros(16_000, dtype=np.int16),
+                                            chunk_speech_frames=30))
+        assert await until(lambda: "turn_audio_start" in jtypes()), "reply never started"
+
+        # Suspected barge-in -> pause.
+        bus.publish("speech_onset", **_common())
+        assert await until(lambda: "playback_pause" in jtypes()), "no pause on onset"
+        assert out._paused is True
+
+        # Confirmed barge-in -> flush + cancel.
+        bus.publish("speech_start", **_common())
+        assert await until(lambda: "playback_flush" in jtypes()), "no flush on start"
+        assert metrics.counters.get("barge_in") == 1
+        assert out._paused is False
+
+        at.cancel(); dt.cancel()
+        await asyncio.gather(at, dt, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_onset_cancel_resumes_playback():
+    """A false-alarm onset (ONSET then CANCEL) pauses and then resumes, nothing dropped."""
+    async def run():
+        bus = EventBus()
+        out = Outbox(lead_ms=0)
+
+        async def get_images(_):
+            return VisualContext([])
+
+        models = FakeModels()
+        models.vlm = MockVLM(ttft_ms=50, tokens_per_s=20)
+        agent = Agent(ServerConfig(), models, bus, Metrics(), out, get_images)
+        at = asyncio.create_task(agent.run())
+        sent: list = []
+        async def drain():
+            while True:
+                sent.append(await out.get())
+        dt = asyncio.create_task(drain())
+
+        loop = asyncio.get_running_loop()
+        async def until(pred, timeout=5.0):
+            end = loop.time() + timeout
+            while loop.time() < end:
+                if pred():
+                    return True
+                await asyncio.sleep(0.01)
+            return False
+        def jtypes():
+            return [json.loads(m)["type"] for m in sent if isinstance(m, str)]
+
+        bus.publish("speech_start", **_common(detection_delay_ms=64.0))
+        bus.publish("speech_end", **_common(utterance_ms=1000.0, forced=False,
+                                            audio=np.zeros(16_000, dtype=np.int16),
+                                            chunk=np.zeros(16_000, dtype=np.int16),
+                                            chunk_speech_frames=30))
+        assert await until(lambda: "turn_audio_start" in jtypes())
+
+        bus.publish("speech_onset", **_common())
+        assert await until(lambda: "playback_pause" in jtypes())
+        bus.publish("speech_onset_cancel", **_common())
+        assert await until(lambda: "playback_resume" in jtypes())
+        assert out._paused is False
+        assert "playback_flush" not in jtypes()     # nothing was dropped
+
+        at.cancel(); dt.cancel()
+        await asyncio.gather(at, dt, return_exceptions=True)
+
+    asyncio.run(run())

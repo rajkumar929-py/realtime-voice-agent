@@ -28,6 +28,7 @@ class Outbox:
         self._audio: deque[tuple[bytes, float]] = deque()  # (packet, duration_ms)
         self._wake = asyncio.Event()
         self._play_until = 0.0            # server time the client will finish playing what we sent
+        self._paused = False              # barge-in: hold audio (control still flows)
 
     # ------------------------------------------------------------ producers
     def put_json(self, text: str) -> None:
@@ -37,6 +38,27 @@ class Outbox:
     def put_audio(self, packet: bytes, dur_ms: float) -> None:
         self._audio.append((packet, dur_ms))
         self._wake.set()
+
+    # ------------------------------------------------------------ barge-in
+    def pause(self) -> None:
+        """Stop sending audio (control keeps flowing). Used when speech is suspected."""
+        self._paused = True
+
+    def resume(self) -> None:
+        """Resume paced audio from the current moment (a suspected barge-in was a false
+        alarm). Pacing restarts cleanly so we don't dump the backlog in one burst."""
+        self._paused = False
+        self._play_until = 0.0
+        self._wake.set()
+
+    def flush(self) -> int:
+        """Drop all queued audio (barge-in confirmed). Returns how many packets were lost."""
+        dropped = len(self._audio)
+        self._audio.clear()
+        self._play_until = 0.0
+        self._paused = False
+        self._wake.set()
+        return dropped
 
     @property
     def audio_pending(self) -> int:
@@ -51,7 +73,7 @@ class Outbox:
             if self._control:                      # control always wins
                 return self._control.popleft()
             timeout = None
-            if self._audio:
+            if self._audio and not self._paused:
                 now = now_ms()
                 ahead = self._play_until - now     # how far ahead of playback we already are
                 if self.lead_ms <= 0 or ahead <= self.lead_ms:

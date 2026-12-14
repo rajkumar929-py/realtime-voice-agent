@@ -1,20 +1,36 @@
 // AudioWorklet: plays queued TTS audio on the audio thread. The server streams audio
 // in small packets; we queue them and emit a steady stream, posting "started" the
 // instant the first sample actually leaves (that's how the client measures the TTFAB
-// the user truly hears). Phase 4 adds pause/flush here for barge-in.
+// the user truly hears).
+//
+// Barge-in (Phase 4) is handled here because the audio thread reacts on the very next
+// 128-sample render quantum (< 3 ms): "pause" goes silent but keeps the queue (a
+// suspected interruption), "resume" continues from the same spot (false alarm), "flush"
+// drops everything (interruption confirmed).
 class PlaybackProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
     this.queue = [];
     this.offset = 0;      // read position within queue[0]
     this.playing = false;
+    this.paused = false;
     this.port.onmessage = (e) => {
-      if (e.data.type === "push") this.queue.push(e.data.samples);
+      const t = e.data.type;
+      if (t === "push") this.queue.push(e.data.samples);
+      else if (t === "pause") this.paused = true;
+      else if (t === "resume") this.paused = false;
+      else if (t === "flush") {
+        this.paused = false;
+        this.queue = [];
+        this.offset = 0;
+        this.playing = false;
+      }
     };
   }
 
   process(_inputs, outputs) {
     const out = outputs[0][0];
+    if (this.paused) { out.fill(0); return true; }   // silent, but keep the queue for resume
     let i = 0;
     while (i < out.length && this.queue.length) {
       const buf = this.queue[0];

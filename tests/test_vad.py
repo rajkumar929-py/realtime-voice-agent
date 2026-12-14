@@ -32,7 +32,8 @@ def test_start_requires_min_speech():
     seg = Segmenter(cfg)
     # Two loud frames then back to silence: one frame short of the 3 needed.
     events = drive(seg, [0.9, 0.9, 0.0, 0.0])
-    assert events == []
+    # An onset hint may fire and then cancel, but speech must never be confirmed.
+    assert EventType.SPEECH_START not in [e.type for e, _ in events]
     assert not seg.in_speech
 
 
@@ -42,16 +43,18 @@ def test_start_and_end_boundaries_are_sample_accurate():
     # 3 speech frames (start fires on frame 2), 2 speech, then 3 silence (end on the 3rd).
     probs = [0.9, 0.9, 0.9, 0.9, 0.9, 0.0, 0.0, 0.0]
     events = drive(seg, probs)
-    kinds = [(e.type, i) for e, i in events]
-    assert kinds == [(EventType.SPEECH_START, 2), (EventType.SPEECH_END, 7)]
+    # Ignore the early onset hint; check the confirmed start/end boundaries.
+    decisions = [(e.type, i) for e, i in events
+                 if e.type in (EventType.SPEECH_START, EventType.SPEECH_END)]
+    assert decisions == [(EventType.SPEECH_START, 2), (EventType.SPEECH_END, 7)]
 
-    start = events[0][0]
+    start = next(e for e, _ in events if e.type == EventType.SPEECH_START)
     # Speech truly began at frame 0 (3-frame run ending at frame 2).
     assert start.speech_at == 0
     assert start.decided_at == 3 * FRAME_SAMPLES
     assert start.detection_delay_ms == pytest.approx(96.0)
 
-    end = events[1][0]
+    end = next(e for e, _ in events if e.type == EventType.SPEECH_END)
     # 5 speech frames were seen; silence began after them, at sample 5*FRAME_SAMPLES.
     assert end.speech_at == 5 * FRAME_SAMPLES
     assert end.audio is not None and not end.forced
@@ -65,7 +68,9 @@ def test_hysteresis_keeps_turn_alive_in_the_dip():
     seg = Segmenter(cfg)
     # start, then dips into the hysteresis band (0.4) repeatedly: no end should fire.
     events = drive(seg, [0.9, 0.9, 0.9, 0.4, 0.4, 0.4, 0.4, 0.4])
-    assert [e.type for e, _ in events] == [EventType.SPEECH_START]
+    decisions = [e.type for e, _ in events if e.type not in
+                 (EventType.SPEECH_ONSET, EventType.SPEECH_ONSET_CANCEL)]
+    assert decisions == [EventType.SPEECH_START]   # no end fires in the dip
     assert seg.in_speech  # still mid-turn
 
 
@@ -105,6 +110,27 @@ def test_mid_utterance_pause_emits_a_chunk():
     pause = next(e for e, _ in events if e.type == EventType.SPEECH_PAUSE)
     assert pause.chunk is not None and len(pause.chunk) > 0
     assert pause.chunk_speech_frames > 0
+
+
+def test_onset_precedes_start_for_barge_in():
+    """SPEECH_ONSET fires on the first speech frame, well before SPEECH_START is confirmed
+    min_speech_ms later — that early frame is what pauses playback for barge-in."""
+    cfg = VADConfig(min_speech_ms=96, preroll_ms=0)   # 96 ms = 3 frames
+    seg = Segmenter(cfg)
+    events = drive(seg, [0.9, 0.9, 0.9])
+    kinds = [e.type for e, _ in events]
+    assert kinds[0] == EventType.SPEECH_ONSET          # first frame
+    assert EventType.SPEECH_START in kinds             # confirmed at frame 3
+    assert kinds.index(EventType.SPEECH_ONSET) < kinds.index(EventType.SPEECH_START)
+
+
+def test_onset_is_cancelled_on_a_false_alarm():
+    """A single stray frame emits SPEECH_ONSET, then SPEECH_ONSET_CANCEL when it doesn't
+    hold — so paused playback can resume instead of hanging."""
+    cfg = VADConfig(min_speech_ms=96, preroll_ms=0)
+    seg = Segmenter(cfg)
+    kinds = [e.type for e, _ in drive(seg, [0.9, 0.0])]
+    assert kinds == [EventType.SPEECH_ONSET, EventType.SPEECH_ONSET_CANCEL]
 
 
 def test_silero_model_smoke():

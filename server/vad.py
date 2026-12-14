@@ -69,6 +69,11 @@ class EventType(str, Enum):
     # A short pause inside an utterance: a safe point to transcribe the speech before it,
     # so at SPEECH_END only the remaining tail is left (incremental ASR).
     SPEECH_PAUSE = "speech_pause"
+    # The very first frame above threshold, before SPEECH_START is confirmed: the earliest
+    # possible signal, used to pause playback for barge-in. CANCEL retracts it if the run
+    # dies before confirming (a false alarm) so playback can resume.
+    SPEECH_ONSET = "speech_onset"
+    SPEECH_ONSET_CANCEL = "speech_onset_cancel"
 
 
 @dataclass
@@ -113,6 +118,7 @@ class Segmenter:
         self.position = 0          # total samples consumed
         self.in_speech = False
         self._speech_run = 0       # consecutive frames >= threshold
+        self._onset_sent = False   # a SPEECH_ONSET is outstanding for the current run
         self._silence_run = 0      # consecutive frames < neg_threshold (while in speech)
         self._utterance: list[np.ndarray] = []
         self._utt_start = 0
@@ -128,18 +134,28 @@ class Segmenter:
         if not self.in_speech:
             # --- Waiting for speech to start -----------------------------------------
             self._preroll.append(frame)
-            # Count a run of speech frames; any sub-threshold frame resets it.
-            self._speech_run = self._speech_run + 1 if prob >= cfg.threshold else 0
-            if self._speech_run >= self._min_speech:
-                self.in_speech = True
-                self._silence_run = 0
-                self._utterance = list(self._preroll)   # start with the pre-roll
-                self._chunk_from = 0
-                self._chunk_speech = self._speech_run
-                self._preroll.clear()
-                # Speech really began min_speech frames ago, at the start of the run.
-                self._utt_start = self.position - self._speech_run * FRAME_SAMPLES
-                return VADEvent(EventType.SPEECH_START, self.position, self._utt_start)
+            if prob >= cfg.threshold:
+                self._speech_run += 1
+                if self._speech_run >= self._min_speech:
+                    self.in_speech = True
+                    self._silence_run = 0
+                    self._onset_sent = False
+                    self._utterance = list(self._preroll)   # start with the pre-roll
+                    self._chunk_from = 0
+                    self._chunk_speech = self._speech_run
+                    self._preroll.clear()
+                    # Speech really began min_speech frames ago, at the start of the run.
+                    self._utt_start = self.position - self._speech_run * FRAME_SAMPLES
+                    return VADEvent(EventType.SPEECH_START, self.position, self._utt_start)
+                if not self._onset_sent:                    # earliest hint, for barge-in
+                    self._onset_sent = True
+                    return VADEvent(EventType.SPEECH_ONSET, self.position, self.position)
+            else:
+                broke = self._speech_run > 0
+                self._speech_run = 0
+                if self._onset_sent and broke:              # the hint didn't pan out
+                    self._onset_sent = False
+                    return VADEvent(EventType.SPEECH_ONSET_CANCEL, self.position, self.position)
             return None
 
         # --- In speech: accumulate, watch for the end -------------------------------

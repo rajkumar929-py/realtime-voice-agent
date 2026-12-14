@@ -128,6 +128,9 @@ class AgentConfig:
     # they really did). Hides the VLM's think-time behind the end of speech. The biggest
     # TTFAB lever once ASR is off the critical path.
     speculative: bool = True
+    # Barge-in: pause playback the instant speech is suspected (SPEECH_ONSET), then flush
+    # and cancel the reply once it's confirmed (SPEECH_START) — so the user can interrupt.
+    barge_in: bool = True
 
 
 @dataclass

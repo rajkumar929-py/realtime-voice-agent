@@ -215,7 +215,11 @@ class Session:
                 detection_delay_ms=round(ev.detection_delay_ms, 1),
                 frame_client_ts=item.packet.client_ts,  # lets the client time a round trip
             )
-            if ev.type is EventType.SPEECH_START:
+            if ev.type is EventType.SPEECH_ONSET:
+                self.bus.publish("speech_onset", **common)
+            elif ev.type is EventType.SPEECH_ONSET_CANCEL:
+                self.bus.publish("speech_onset_cancel", **common)
+            elif ev.type is EventType.SPEECH_START:
                 self.bus.publish("speech_start", **common)
             elif ev.type is EventType.SPEECH_PAUSE:
                 # Mid-utterance pause: hand the chunk to the agent for incremental ASR.

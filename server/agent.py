@@ -95,10 +95,13 @@ class Agent:
         self.get_images = get_images
         self.history: list[Message] = []
         self.transcriber = IncrementalTranscriber(models.asr, models.asr_exec)
-        self._events = bus.subscribe("speech_start", "speech_pause", "speech_end")
+        self._events = bus.subscribe("speech_onset", "speech_onset_cancel",
+                                     "speech_start", "speech_pause", "speech_end")
         self._turn_task: asyncio.Task | None = None   # the active committed turn
         self._spec_task: asyncio.Task | None = None    # a speculative turn in flight
         self._spec_turn: Turn | None = None
+        self._playing = False      # a committed turn's audio is going to the client
+        self._paused = False       # playback paused pending a suspected barge-in
         self._turn_seq = 0
         self._out_seq = 0
 
@@ -106,9 +109,12 @@ class Agent:
         try:
             while True:
                 ev = await self._events.get()
-                if ev.name == "speech_start":
-                    self.transcriber.reset()          # a fresh utterance begins
-                    self._cancel_spec()
+                if ev.name == "speech_onset":
+                    self._on_onset()                  # suspected barge-in: pause playback
+                elif ev.name == "speech_onset_cancel":
+                    self._on_onset_cancel()           # false alarm: resume playback
+                elif ev.name == "speech_start":
+                    self._on_speech_start()           # confirmed: interrupt + new utterance
                 elif ev.name == "speech_pause":
                     await self._on_pause(ev)          # incremental ASR + maybe speculate
                 elif ev.name == "speech_end":
@@ -140,20 +146,52 @@ class Agent:
             self.out.put_json(json.dumps(dict(
                 type="turn_audio_start", turn=trn.id,
                 ttfab_ms=round(trn.marks["first_audio"] - trn.speech_end_ms, 1))))
+        self._playing = True                           # a reply is now audible to the client
         self.out.put_audio(pkt, dur_ms)
 
     def _release(self, turn: Turn) -> None:
         """Commit a held turn: flush its buffered output to the outbox. The heard TTFAB is
         measured here (when audio first reaches the client), not when it was generated."""
         turn.held = False
-        if any(k == "audio" for k, _, _ in turn.buffer) and "first_audio" not in turn.marks:
-            turn.mark("first_audio")
-            self.out.put_json(json.dumps(dict(
-                type="turn_audio_start", turn=turn.id,
-                ttfab_ms=round(turn.marks["first_audio"] - turn.speech_end_ms, 1))))
+        if any(k == "audio" for k, _, _ in turn.buffer):
+            self._playing = True
+            if "first_audio" not in turn.marks:
+                turn.mark("first_audio")
+                self.out.put_json(json.dumps(dict(
+                    type="turn_audio_start", turn=turn.id,
+                    ttfab_ms=round(turn.marks["first_audio"] - turn.speech_end_ms, 1))))
         for kind, data, dur in turn.buffer:
             self.out.put_json(data) if kind == "json" else self.out.put_audio(data, dur)
         turn.buffer.clear()
+
+    # --- barge-in -----------------------------------------------------------------------
+    def _on_onset(self) -> None:
+        # Earliest hint of speech: if we're talking, pause playback both ends right now.
+        if self.cfg.agent.barge_in and self._playing and not self._paused:
+            self._paused = True
+            self.out.pause()
+            self._send_json(type="playback_pause")
+
+    def _on_onset_cancel(self) -> None:
+        # The hint didn't hold: resume where we left off.
+        if self._paused:
+            self._paused = False
+            self.out.resume()
+            self._send_json(type="playback_resume")
+
+    def _on_speech_start(self) -> None:
+        self.transcriber.reset()                  # a fresh utterance begins
+        self._cancel_spec()
+        if self.cfg.agent.barge_in and self._playing:
+            # Confirmed barge-in: stop the reply and clear everything in flight.
+            self._cancel_prev_turn()
+            dropped = self.out.flush()
+            self._send_json(type="playback_flush")
+            self._playing = self._paused = False
+            self.metrics.inc("barge_in")
+            log.info("barge-in: cancelled turn, dropped %d audio packets", dropped)
+        elif self._paused:                         # paused but nothing to interrupt
+            self._on_onset_cancel()
 
     # --- event handlers -----------------------------------------------------------------
     def _add_chunk(self, ev: Event) -> None:
@@ -291,6 +329,7 @@ class Agent:
             turn.spoken.append(chunk)
 
     def _finish(self, turn: Turn) -> None:
+        self._playing = False               # this reply is done; nothing to interrupt now
         said = " ".join(turn.spoken)
         self.history += [Message("user", turn.user_text), Message("assistant", said)]
         t = turn.timings()

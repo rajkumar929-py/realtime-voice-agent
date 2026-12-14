@@ -160,6 +160,11 @@ class Player {
     this.node.port.postMessage({ type: "push", samples: f }, [f.buffer]);
   }
 
+  // Barge-in: these reach the audio thread within one render quantum (< 3 ms).
+  pause() { this.node?.port.postMessage({ type: "pause" }); }
+  resume() { this.node?.port.postMessage({ type: "resume" }); }
+  flush() { this.node?.port.postMessage({ type: "flush" }); }
+
   // Time from "first sample emitted" in the worklet to sound actually leaving the speaker.
   get outputLatencyMs() {
     return this.ctx ? ((this.ctx.outputLatency || 0) + (this.ctx.baseLatency || 0)) * 1000 : 0;
@@ -277,6 +282,17 @@ function onMessage(m) {
     case "turn_skipped":
     case "turn_error":
       awaitingAudio = false;
+      break;
+    case "playback_pause":                   // barge-in suspected: go silent, keep the queue
+      player.pause();
+      break;
+    case "playback_resume":                  // false alarm: carry on
+      player.resume();
+      break;
+    case "playback_flush":                   // barge-in confirmed: drop the rest of the reply
+      player.flush();
+      awaitingAudio = false;
+      ui.log("end", "barge-in — playback cut");
       break;
     case "pong": {
       const rtt = performance.now() - m.t;
