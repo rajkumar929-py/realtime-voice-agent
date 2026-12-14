@@ -36,14 +36,37 @@ The design is built in four phases, matching the challenge's task breakdown:
 
 ## Quick start
 
-_(Filled in as the phases land.)_
+```bash
+# 1. install dependencies (a virtualenv is recommended)
+pip install -r requirements.txt          # runtime
+pip install -r requirements-dev.txt      # + test tooling
+
+# 2. place the model weights under models/ (see server/config.py for names):
+#    silero_vad.onnx, Moonshine (auto), en_US-lessac-medium.onnx (Piper)
+
+# 3. run the server, then open http://localhost:8000 in a browser
+python -m uvicorn server.app:app --port 8000
+#    hard-refresh the page (Ctrl+Shift+R) after any client change
+
+# transport + VAD + vision only, with no models loaded:
+VA_PIPELINE=0 python -m uvicorn server.app:app --port 8000
+```
+
+## Testing & benchmarks
+
+```bash
+pytest -q                          # 26 tests: VAD, vision, ASR/TTS, session, agent
+python -m tools.bench_e2e --trials 6   # end-to-end TTFAB + barge-in latency
+curl -s localhost:8000/metrics         # live latency percentiles + counters
+```
 
 ## Layout
 
 ```
 server/      the async pipeline (one module per responsibility)
-client/      browser capture + playback (added in Phase 1)
-tools/       benchmarks and offline evaluation (added per phase)
+client/      browser capture + playback
+tools/       benchmarks and offline evaluation
 tests/       one suite per component
+report/      the project report (LaTeX + PDF)
 models/      ONNX weights — git-ignored, not committed
 ```
