@@ -179,13 +179,26 @@ def make_cfg(mode: str) -> ServerConfig:
     return cfg
 
 
-async def run(args) -> None:
+def build_models(args):
+    """ASR/TTS always run locally; the VLM is either the deterministic mock or a real
+    OpenAI-compatible endpoint (e.g. vLLM reached over a tunnel) -- the rebuild's own
+    pipeline, measured against a real model."""
     from server.agent import Models
 
+    cfg = ServerConfig()
+    if args.vlm == "openai":
+        cfg = replace(cfg, llm=replace(cfg.llm, backend="openai",
+                                       base_url=args.base_url, model=args.model,
+                                       api_key=args.api_key))
+    models = Models(cfg)
+    models.warmup()                                  # warms local ASR + TTS
+    return models
+
+
+async def run(args) -> None:
     print("loading models (this is the one-time warmup)...")
     t = time.perf_counter()
-    models = Models(ServerConfig())
-    models.warmup()
+    models = build_models(args)
     print(f"  ready in {time.perf_counter() - t:.1f}s: {models.describe()}\n")
 
     pcm = load_pcm()
@@ -195,6 +208,10 @@ async def run(args) -> None:
     span = max(1.0, secs - window - 1.0)
     offsets = [span * i / max(1, args.trials - 1) for i in range(args.trials)]
     utts = [frames_of(pcm[int(o * 16000):int((o + window) * 16000)]) for o in offsets]
+
+    if args.vlm == "openai":                         # prime the connection + vLLM cache
+        print("priming the remote VLM (first call discarded)...")
+        await ttfab_trial(make_cfg("speculative"), models, utts[0])
 
     print(f"TTFAB over {args.trials} utterances of ~{window:.1f}s "
           f"(server-measured, ms after end of speech):\n")
@@ -241,6 +258,12 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="End-to-end TTFAB + barge-in benchmark.")
     ap.add_argument("--trials", type=int, default=6, help="utterances per configuration")
     ap.add_argument("--window", type=float, default=2.2, help="seconds of speech per utterance")
+    ap.add_argument("--vlm", choices=("mock", "openai"), default="mock",
+                    help="mock (local, reproducible) or openai (a real vLLM endpoint)")
+    ap.add_argument("--base-url", default="http://localhost:8001",
+                    help="OpenAI-compatible base URL (no /v1), e.g. the cloudflared tunnel")
+    ap.add_argument("--model", default="vlm", help="served model name")
+    ap.add_argument("--api-key", default="none")
     asyncio.run(run(ap.parse_args()))
 
 
