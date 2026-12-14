@@ -34,7 +34,7 @@ class Transport {
     };
     ws.onmessage = (e) => {
       if (typeof e.data === "string") this.handlers.message(JSON.parse(e.data));
-      // (binary frames from the server are AUDIO_OUT — ignored until Phase 3.)
+      else this.handlers.binary(e.data);     // AUDIO_OUT packets (Phase 3)
     };
     ws.onclose = () => {
       this.handlers.status("off", "disconnected");
@@ -135,6 +135,39 @@ class Capture {
   }
 }
 
+// --------------------------------------------------------------------- playback
+// Plays the AUDIO_OUT packets the server streams back, via the playback worklet.
+class Player {
+  constructor(onEvent) { this.ctx = null; this.node = null; this.onEvent = onEvent; }
+
+  async init(sampleRate) {
+    if (this.ctx && this.ctx.sampleRate === sampleRate) return;
+    await this.close();
+    // Created after a Start click, so the page already has user activation for audio.
+    this.ctx = new AudioContext({ sampleRate, latencyHint: "interactive" });
+    await this.ctx.audioWorklet.addModule("playback-worklet.js");
+    this.node = new AudioWorkletNode(this.ctx, "playback-processor");
+    this.node.port.onmessage = (e) => this.onEvent(e.data);
+    this.node.connect(this.ctx.destination);
+    await this.ctx.resume();
+  }
+
+  push(int16Buffer) {
+    if (!this.node) return;
+    const pcm = new Int16Array(int16Buffer);
+    const f = new Float32Array(pcm.length);
+    for (let i = 0; i < pcm.length; i++) f[i] = pcm[i] / 32768;   // int16 -> float [-1,1]
+    this.node.port.postMessage({ type: "push", samples: f }, [f.buffer]);
+  }
+
+  // Time from "first sample emitted" in the worklet to sound actually leaving the speaker.
+  get outputLatencyMs() {
+    return this.ctx ? ((this.ctx.outputLatency || 0) + (this.ctx.baseLatency || 0)) * 1000 : 0;
+  }
+
+  async close() { await this.ctx?.close(); this.ctx = this.node = null; }
+}
+
 // --------------------------------------------------------------------- UI
 const ui = {
   status(cls, text) { $("conn").className = `pill ${cls}`; $("conn").textContent = text; },
@@ -158,10 +191,42 @@ const ui = {
   },
 };
 
+// Conversation view: one entry per turn, filled in as events arrive.
+const chat = {
+  entries: new Map(),
+  entry(turn) {
+    if (!this.entries.has(turn)) {
+      const el = document.createElement("div");
+      el.className = "turn";
+      el.innerHTML = `<p class="user"></p><p class="bot"></p><p class="timing"></p>`;
+      $("chat").prepend(el);
+      this.entries.set(turn, el);
+    }
+    return this.entries.get(turn);
+  },
+};
+
+// Client-side TTFAB: the true end of speech (client clock) -> first sample played.
+let speechEndClientTs = null;
+let awaitingAudio = false;
+
+function onPlayback(e) {
+  if (e.type === "started" && awaitingAudio && speechEndClientTs !== null) {
+    awaitingAudio = false;
+    const ttfab = performance.now() - speechEndClientTs + player.outputLatencyMs;
+    ui.setStat("TTFAB (heard, last)", `${ttfab.toFixed(0)} ms`);
+    ui.log("start", `playback started — TTFAB ${ttfab.toFixed(0)} ms (as heard)`);
+  }
+}
+
 function onMessage(m) {
   switch (m.type) {
     case "ready":
       ui.log("", `session ${m.session} ready (${m.sample_rate} Hz, ${m.frame_samples}-sample frames)`);
+      if (m.models) {
+        ui.setStat("models", `${m.models.asr} · ${m.models.vlm} · ${m.models.tts}`);
+        player.init(m.models.tts_sample_rate).catch((e) => ui.log("", `audio output error: ${e.message}`));
+      }
       break;
     case "vad_level":
       $("meter-bar").style.width = `${Math.round(m.p * 100)}%`;
@@ -176,6 +241,8 @@ function onMessage(m) {
       ui.speaking(false);
       ui.log("end", `speech_end @${m.stream_ms} ms, utterance ${(m.utterance_ms / 1000).toFixed(2)} s, ` +
         `endpoint delay ${m.detection_delay_ms} ms${m.forced ? " (forced)" : ""}`);
+      speechEndClientTs = m.frame_client_ts - m.detection_delay_ms;  // true end of speech
+      awaitingAudio = true;
       break;
     case "keyframe": {
       const url = capture.frameUrl(m.seq);
@@ -190,6 +257,27 @@ function onMessage(m) {
       ui.log("", `keyframe #${m.seq} (${m.reason}) — kept ${m.kept} of ${m.seen}`);
       break;
     }
+    case "transcript_final":
+      chat.entry(m.turn).querySelector(".user").textContent = `you: ${m.text}`;
+      break;
+    case "assistant_delta":
+      chat.entry(m.turn).querySelector(".bot").textContent += m.text;  // live, token by token
+      break;
+    case "turn_audio_start":
+      ui.setStat("TTFAB (server, last)", `${m.ttfab_ms} ms`);
+      break;
+    case "turn_end": {
+      const t = m.timings, f = (k) => (k in t ? t[k] : "–");
+      chat.entry(m.turn).querySelector(".bot").textContent = m.text;   // final clean text
+      chat.entry(m.turn).querySelector(".timing").textContent =
+        `endpoint ${f("vad_end")} · asr ${f("asr_done")} · 1st token ${f("llm_first_token")} · ` +
+        `1st audio ${f("first_audio")} ms`;
+      break;
+    }
+    case "turn_skipped":
+    case "turn_error":
+      awaitingAudio = false;
+      break;
     case "pong": {
       const rtt = performance.now() - m.t;
       ui.setStat("round trip", `${rtt.toFixed(0)} ms`);
@@ -210,7 +298,14 @@ function onMessage(m) {
 
 // --------------------------------------------------------------------- wiring
 const wsUrl = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`;
-const transport = new Transport(wsUrl, { status: ui.status, message: onMessage });
+const player = new Player(onPlayback);
+const transport = new Transport(wsUrl, {
+  status: ui.status,
+  message: onMessage,
+  binary: (buf) => {
+    if (new DataView(buf).getUint8(0) === Kind.AUDIO_OUT) player.push(buf.slice(HEADER));
+  },
+});
 const capture = new Capture(transport);
 let pingTimer = null;
 
@@ -232,6 +327,7 @@ $("start").onclick = async () => {
 $("stop").onclick = () => {
   clearInterval(pingTimer);
   capture.stop();
+  player.close();
   transport.close();
   ui.speaking(false);
   $("stop").disabled = true;
