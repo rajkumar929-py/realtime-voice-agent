@@ -98,20 +98,24 @@ class IncrementalTranscriber:
         self._parts.append(fut)
         return fut
 
-    def partial(self) -> str:
-        """Text of the chunks that have finished so far (for live captions)."""
-        return " ".join(f.result() for f in self._parts
-                        if f.done() and not f.cancelled() and f.exception() is None)
-
-    async def finish(self, tail: np.ndarray, speech_frames: int) -> str:
-        """Add the final tail and wait for every chunk. Returns the full transcript."""
-        self.add_chunk(tail, speech_frames)
-        parts, self._parts = self._parts, []
-        texts = await asyncio.gather(*parts, return_exceptions=True)
+    @staticmethod
+    def _join(texts) -> str:
         out = []
         for t in texts:
             if isinstance(t, BaseException):
                 log.error("ASR chunk failed: %r", t)
             elif t:
-                out.append(t)
+                out.append(t.strip())
         return " ".join(out)
+
+    async def text(self) -> str:
+        """Transcript of every chunk handed over so far, without consuming them — so a
+        later finish() (or another text()) still sees them. Used by speculative start."""
+        return self._join(await asyncio.gather(*self._parts, return_exceptions=True))
+
+    async def finish(self, tail: np.ndarray, speech_frames: int) -> str:
+        """Add the final tail and wait for every chunk. Returns the full transcript and
+        resets, ready for the next utterance."""
+        self.add_chunk(tail, speech_frames)
+        parts, self._parts = self._parts, []
+        return self._join(await asyncio.gather(*parts, return_exceptions=True))

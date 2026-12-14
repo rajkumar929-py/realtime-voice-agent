@@ -62,12 +62,18 @@ class Models:
 @dataclass
 class Turn:
     id: int
-    speech_end_ms: float          # server time the user actually stopped speaking
+    speech_end_ms: float | None   # server time the user stopped (None until a spec commits)
     user_text: str = ""
     generated: str = ""           # full VLM output
     spoken: list[str] = field(default_factory=list)  # chunks whose audio was sent
     audio_ms: float = 0.0
     marks: dict[str, float] = field(default_factory=dict)
+    # Speculation: a turn started at a pause is "held" — its output is buffered, not sent,
+    # until speech_end either commits it (release the buffer) or discards it (cancel).
+    speculative: bool = False
+    held: bool = False
+    buffer: list[tuple[str, object, float]] = field(default_factory=list)
+    commit_evt: asyncio.Event = field(default_factory=asyncio.Event)
 
     def mark(self, name: str) -> float:
         """Stamp a stage the first time it happens (later calls are no-ops)."""
@@ -90,7 +96,9 @@ class Agent:
         self.history: list[Message] = []
         self.transcriber = IncrementalTranscriber(models.asr, models.asr_exec)
         self._events = bus.subscribe("speech_start", "speech_pause", "speech_end")
-        self._turn_task: asyncio.Task | None = None
+        self._turn_task: asyncio.Task | None = None   # the active committed turn
+        self._spec_task: asyncio.Task | None = None    # a speculative turn in flight
+        self._spec_turn: Turn | None = None
         self._turn_seq = 0
         self._out_seq = 0
 
@@ -100,12 +108,14 @@ class Agent:
                 ev = await self._events.get()
                 if ev.name == "speech_start":
                     self.transcriber.reset()          # a fresh utterance begins
+                    self._cancel_spec()
                 elif ev.name == "speech_pause":
-                    self._add_chunk(ev)               # transcribe the speech so far, now
+                    await self._on_pause(ev)          # incremental ASR + maybe speculate
                 elif ev.name == "speech_end":
-                    self._on_speech_end(ev)
+                    await self._on_speech_end(ev)
         finally:
             # Session over (client gone): stop generating for a dead socket.
+            self._cancel_spec()
             if self._turn_task and not self._turn_task.done():
                 self._turn_task.cancel()
                 await asyncio.gather(self._turn_task, return_exceptions=True)
@@ -113,42 +123,115 @@ class Agent:
     def _send_json(self, **msg) -> None:
         self.out.put_json(json.dumps(msg))
 
+    # --- per-turn output: direct to the outbox, or buffered while the turn is held ------
+    def _emit_json(self, trn: Turn, **msg) -> None:
+        s = json.dumps(msg)
+        if trn.held:
+            trn.buffer.append(("json", s, 0.0))
+        else:
+            self.out.put_json(s)
+
+    def _emit_audio(self, trn: Turn, pkt: bytes, dur_ms: float) -> None:
+        if trn.held:
+            trn.buffer.append(("audio", pkt, dur_ms))
+            return
+        if "first_audio" not in trn.marks:             # first packet to the client = TTFAB
+            trn.mark("first_audio")
+            self.out.put_json(json.dumps(dict(
+                type="turn_audio_start", turn=trn.id,
+                ttfab_ms=round(trn.marks["first_audio"] - trn.speech_end_ms, 1))))
+        self.out.put_audio(pkt, dur_ms)
+
+    def _release(self, turn: Turn) -> None:
+        """Commit a held turn: flush its buffered output to the outbox. The heard TTFAB is
+        measured here (when audio first reaches the client), not when it was generated."""
+        turn.held = False
+        if any(k == "audio" for k, _, _ in turn.buffer) and "first_audio" not in turn.marks:
+            turn.mark("first_audio")
+            self.out.put_json(json.dumps(dict(
+                type="turn_audio_start", turn=turn.id,
+                ttfab_ms=round(turn.marks["first_audio"] - turn.speech_end_ms, 1))))
+        for kind, data, dur in turn.buffer:
+            self.out.put_json(data) if kind == "json" else self.out.put_audio(data, dur)
+        turn.buffer.clear()
+
+    # --- event handlers -----------------------------------------------------------------
     def _add_chunk(self, ev: Event) -> None:
         # Incremental ASR: transcribe the speech up to this pause while the user talks on.
         self.transcriber.add_chunk(ev.data["chunk"], ev.data["chunk_speech_frames"])
 
-    def _on_speech_end(self, ev: Event) -> None:
-        # A new utterance supersedes any turn still being produced.
-        if self._turn_task and not self._turn_task.done():
-            self._turn_task.cancel()
+    async def _on_pause(self, ev: Event) -> None:
+        self._add_chunk(ev)
+        if not self.cfg.agent.speculative:
+            return
+        # Speculate: start a full turn from the transcript so far, but hold its output.
+        # If the user turns out to be done, we release it the instant they stop.
+        text = (await self.transcriber.text()).strip()
+        if not text:
+            return
+        self._cancel_spec()
         self._turn_seq += 1
+        turn = Turn(self._turn_seq, speech_end_ms=None, speculative=True, held=True)
+        turn.user_text = text
+        turn.mark("asr_done")              # ASR already done, before speech even ended
+        self._spec_turn = turn
+        self._spec_task = asyncio.create_task(self._run_turn_from_text(turn, text))
+
+    async def _on_speech_end(self, ev: Event) -> None:
+        final = (await self.transcriber.finish(
+            ev.data["chunk"], ev.data["chunk_speech_frames"])).strip()
+        spec = self._spec_turn
+        # A speculation is a HIT when the tail added no speech (only trailing silence) and
+        # its transcript matches: it was generated from the whole utterance already.
+        if spec and ev.data["chunk_speech_frames"] == 0 and final == spec.user_text:
+            self._cancel_prev_turn()
+            self._commit(spec, ev)
+            self.metrics.inc("speculative_hit")
+            return
+        # Miss (or speculation off): discard it and run a fresh turn with the full text.
+        self._cancel_spec()
+        self._cancel_prev_turn()
+        self._turn_seq += 1
+        if not final:
+            self._send_json(type="turn_skipped", turn=self._turn_seq, reason="empty transcript")
+            return
+        self.metrics.inc("speculative_miss" if spec else "no_speculation")
         turn = Turn(self._turn_seq, speech_end_ms=ev.t - ev.data["detection_delay_ms"])
         turn.marks["vad_end"] = ev.t
-        self._turn_task = asyncio.create_task(
-            self._run_turn(turn, ev.data["chunk"], ev.data["chunk_speech_frames"]))
+        turn.user_text = final
+        turn.mark("asr_done")
+        self._turn_task = asyncio.create_task(self._run_turn_from_text(turn, final))
 
-    async def _run_turn(self, turn: Turn, tail: np.ndarray, tail_speech: int) -> None:
+    def _commit(self, turn: Turn, ev: Event) -> None:
+        turn.speech_end_ms = ev.t - ev.data["detection_delay_ms"]
+        turn.marks["vad_end"] = ev.t
+        self._release(turn)                # flush buffer; ongoing generation now goes direct
+        turn.commit_evt.set()              # let the task finalise when generation ends
+        self._turn_task, self._spec_task, self._spec_turn = self._spec_task, None, None
+
+    def _cancel_spec(self) -> None:
+        if self._spec_task and not self._spec_task.done():
+            self._spec_task.cancel()
+        self._spec_task = self._spec_turn = None
+
+    def _cancel_prev_turn(self) -> None:
+        if self._turn_task and not self._turn_task.done():
+            self._turn_task.cancel()
+
+    async def _run_turn_from_text(self, turn: Turn, text: str) -> None:
         tts_q: asyncio.Queue[str | None] = asyncio.Queue()
         tts_task: asyncio.Task | None = None
         try:
-            # 1. Finish transcription: await the pause-chunks already running, plus the
-            #    short tail. The bulk was done while the user was still speaking.
-            text = (await self.transcriber.finish(tail, tail_speech)).strip()
-            turn.mark("asr_done")
-            if not text:
-                self._send_json(type="turn_skipped", turn=turn.id, reason="empty transcript")
-                return
-            turn.user_text = text
-            self._send_json(type="transcript_final", turn=turn.id, text=text)
+            self._emit_json(turn, type="transcript_final", turn=turn.id, text=text)
 
-            # 2. Pick the images for this question.
+            # 1. Pick the images for this question.
             visual = await self.get_images(None)
             turn.mark("images_selected")
-            self._send_json(type="turn_images", turn=turn.id, tokens=visual.tokens,
+            self._emit_json(turn, type="turn_images", turn=turn.id, tokens=visual.tokens,
                             images=[{"seq": i.seq, "role": i.role, "tokens": i.tokens}
                                     for i in visual.images])
 
-            # 3. Stream the VLM; feed clauses to TTS as they form (the overlap).
+            # 2. Stream the VLM; feed clauses to TTS as they form (the overlap).
             messages = self._build_messages(text, visual)
             turn.mark("llm_start")
             tts_task = asyncio.create_task(self._tts_worker(turn, tts_q))
@@ -156,7 +239,7 @@ class Agent:
             async for delta in self.models.vlm.stream(messages):
                 turn.mark("llm_first_token")
                 turn.generated += delta
-                self._send_json(type="assistant_delta", turn=turn.id, text=delta)
+                self._emit_json(turn, type="assistant_delta", turn=turn.id, text=delta)
                 for chunk in chunker.feed(delta):
                     turn.mark("first_chunk")
                     tts_q.put_nowait(chunk)
@@ -168,6 +251,8 @@ class Agent:
             tts_q.put_nowait(None)          # signal end of text to the TTS worker
             await tts_task
             turn.mark("audio_done")
+            if turn.held:                   # speculation finished early — await the verdict
+                await turn.commit_evt.wait()
             self._finish(turn)
         except asyncio.CancelledError:
             if tts_task:
@@ -175,7 +260,7 @@ class Agent:
             raise
         except Exception:
             log.exception("turn %s failed", turn.id)
-            self._send_json(type="turn_error", turn=turn.id)
+            self._emit_json(turn, type="turn_error", turn=turn.id)
             if tts_task:
                 tts_task.cancel()
 
@@ -201,11 +286,7 @@ class Agent:
                 self._out_seq += 1
                 pkt = encode(Kind.AUDIO_OUT, self._out_seq, now_ms(), slice_.tobytes())
                 dur_ms = len(slice_) * 1000 / tts.sample_rate
-                if "first_audio" not in turn.marks:   # first byte out = TTFAB
-                    turn.mark("first_audio")
-                    self._send_json(type="turn_audio_start", turn=turn.id,
-                                    ttfab_ms=round(turn.marks["first_audio"] - turn.speech_end_ms, 1))
-                self.out.put_audio(pkt, dur_ms)
+                self._emit_audio(turn, pkt, dur_ms)    # direct, or buffered if held
                 turn.audio_ms += dur_ms
             turn.spoken.append(chunk)
 

@@ -121,6 +121,16 @@ class TTSConfig:
 
 
 @dataclass
+class AgentConfig:
+    """Phase 3: how the turn manager trades work against latency."""
+    # Speculative start: at a mid-utterance pause, begin the whole turn from the
+    # transcript so far, holding its audio; release it the instant the user stops (if
+    # they really did). Hides the VLM's think-time behind the end of speech. The biggest
+    # TTFAB lever once ASR is off the critical path.
+    speculative: bool = True
+
+
+@dataclass
 class ServerConfig:
     host: str = "0.0.0.0"
     port: int = 8000
@@ -134,6 +144,7 @@ class ServerConfig:
     asr: ASRConfig = field(default_factory=ASRConfig)
     llm: LLMConfig = field(default_factory=LLMConfig)
     tts: TTSConfig = field(default_factory=TTSConfig)
+    agent: AgentConfig = field(default_factory=AgentConfig)
 
 
 def _coerce(current, raw: str):
