@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .asr import ASRBackend, load_asr
+from .asr import ASRBackend, IncrementalTranscriber, load_asr
 from .config import SAMPLE_RATE, ServerConfig
 from .events import Event, EventBus, now_ms
 from .llm import SYSTEM_PROMPT, Message, VLMBackend, load_vlm
@@ -88,7 +88,8 @@ class Agent:
         self.out = out
         self.get_images = get_images
         self.history: list[Message] = []
-        self._events = bus.subscribe("speech_end")
+        self.transcriber = IncrementalTranscriber(models.asr, models.asr_exec)
+        self._events = bus.subscribe("speech_start", "speech_pause", "speech_end")
         self._turn_task: asyncio.Task | None = None
         self._turn_seq = 0
         self._out_seq = 0
@@ -97,7 +98,11 @@ class Agent:
         try:
             while True:
                 ev = await self._events.get()
-                if ev.name == "speech_end":
+                if ev.name == "speech_start":
+                    self.transcriber.reset()          # a fresh utterance begins
+                elif ev.name == "speech_pause":
+                    self._add_chunk(ev)               # transcribe the speech so far, now
+                elif ev.name == "speech_end":
                     self._on_speech_end(ev)
         finally:
             # Session over (client gone): stop generating for a dead socket.
@@ -108,6 +113,10 @@ class Agent:
     def _send_json(self, **msg) -> None:
         self.out.put_json(json.dumps(msg))
 
+    def _add_chunk(self, ev: Event) -> None:
+        # Incremental ASR: transcribe the speech up to this pause while the user talks on.
+        self.transcriber.add_chunk(ev.data["chunk"], ev.data["chunk_speech_frames"])
+
     def _on_speech_end(self, ev: Event) -> None:
         # A new utterance supersedes any turn still being produced.
         if self._turn_task and not self._turn_task.done():
@@ -115,16 +124,16 @@ class Agent:
         self._turn_seq += 1
         turn = Turn(self._turn_seq, speech_end_ms=ev.t - ev.data["detection_delay_ms"])
         turn.marks["vad_end"] = ev.t
-        self._turn_task = asyncio.create_task(self._run_turn(turn, ev.data["audio"]))
+        self._turn_task = asyncio.create_task(
+            self._run_turn(turn, ev.data["chunk"], ev.data["chunk_speech_frames"]))
 
-    async def _run_turn(self, turn: Turn, audio: np.ndarray) -> None:
-        loop = asyncio.get_running_loop()
+    async def _run_turn(self, turn: Turn, tail: np.ndarray, tail_speech: int) -> None:
         tts_q: asyncio.Queue[str | None] = asyncio.Queue()
         tts_task: asyncio.Task | None = None
         try:
-            # 1. Transcribe the whole utterance (on the ASR thread).
-            text = (await loop.run_in_executor(
-                self.models.asr_exec, self.models.asr.transcribe, audio)).strip()
+            # 1. Finish transcription: await the pause-chunks already running, plus the
+            #    short tail. The bulk was done while the user was still speaking.
+            text = (await self.transcriber.finish(tail, tail_speech)).strip()
             turn.mark("asr_done")
             if not text:
                 self._send_json(type="turn_skipped", turn=turn.id, reason="empty transcript")

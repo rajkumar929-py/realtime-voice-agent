@@ -65,10 +65,14 @@ def test_agent_produces_a_turn_with_audio_and_ttfab():
                 sent.append(await out.get())
         drain_task = asyncio.create_task(drain())
 
-        # Fire the event the VAD would publish at the end of an utterance.
+        # Fire the events the VAD would publish for a short (pause-free) utterance:
+        # a start, then an end carrying the whole utterance as the final tail chunk.
+        bus.publish("speech_start", detection_delay_ms=64.0, stream_ms=0.0,
+                    frame_client_ts=0.0)
         bus.publish("speech_end", detection_delay_ms=288.0, stream_ms=0.0,
                     frame_client_ts=0.0, utterance_ms=1000.0, forced=False,
-                    audio=np.zeros(16_000, dtype=np.int16))
+                    audio=np.zeros(16_000, dtype=np.int16),
+                    chunk=np.zeros(16_000, dtype=np.int16), chunk_speech_frames=30)
 
         loop = asyncio.get_running_loop()
         deadline = loop.time() + 10

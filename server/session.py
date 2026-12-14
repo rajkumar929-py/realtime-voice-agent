@@ -217,13 +217,18 @@ class Session:
             )
             if ev.type is EventType.SPEECH_START:
                 self.bus.publish("speech_start", **common)
+            elif ev.type is EventType.SPEECH_PAUSE:
+                # Mid-utterance pause: hand the chunk to the agent for incremental ASR.
+                self.bus.publish("speech_pause", **common, chunk=ev.chunk,
+                                 chunk_speech_frames=ev.chunk_speech_frames)
             else:
                 self.stats["utterances"] += 1
                 dur_ms = len(ev.audio) * 1000 / SAMPLE_RATE
-                # `audio` (a numpy array) rides the bus for later stages; the forwarder
-                # strips it before anything is sent to the browser as JSON.
+                # The numpy arrays (audio, chunk) ride the bus for the agent; the
+                # forwarder strips them before anything is sent to the browser as JSON.
                 self.bus.publish("speech_end", **common, utterance_ms=round(dur_ms, 1),
-                                 forced=ev.forced, audio=ev.audio)
+                                 forced=ev.forced, audio=ev.audio, chunk=ev.chunk,
+                                 chunk_speech_frames=ev.chunk_speech_frames)
 
     async def _video_worker(self) -> None:
         """Analyse each webcam frame and feed the keyframe selector. When a keyframe is

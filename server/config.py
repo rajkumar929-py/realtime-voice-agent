@@ -50,6 +50,12 @@ class VADConfig:
     preroll_ms: int = 320
     # Safety cap: force an end so a detector stuck "open" can't hold the turn forever.
     max_utterance_ms: int = 30_000
+    # A mid-utterance pause this long triggers incremental ASR of the speech before it,
+    # so at the true end only a short tail is left to transcribe. Must be shorter than
+    # min_silence_ms (so it fires before end-of-turn), and only once >= min_chunk_ms of
+    # audio is pending.
+    pause_ms: int = 96
+    min_chunk_ms: int = 800
 
 
 @dataclass

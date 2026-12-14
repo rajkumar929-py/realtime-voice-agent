@@ -66,6 +66,9 @@ class SileroVAD:
 class EventType(str, Enum):
     SPEECH_START = "speech_start"
     SPEECH_END = "speech_end"
+    # A short pause inside an utterance: a safe point to transcribe the speech before it,
+    # so at SPEECH_END only the remaining tail is left (incremental ASR).
+    SPEECH_PAUSE = "speech_pause"
 
 
 @dataclass
@@ -74,6 +77,9 @@ class VADEvent:
     decided_at: int        # stream position (samples) where we *made* the decision
     speech_at: int         # best estimate of where speech actually started/stopped
     audio: np.ndarray | None = field(default=None, repr=False)  # SPEECH_END: whole utterance (int16)
+    # SPEECH_PAUSE / SPEECH_END: audio not yet handed out in an earlier pause chunk.
+    chunk: np.ndarray | None = field(default=None, repr=False)
+    chunk_speech_frames: int = 0  # how many frames in `chunk` were speech (0 => skip ASR)
     forced: bool = False   # SPEECH_END hit the max_utterance_ms cap rather than silence
 
     @property
@@ -95,6 +101,8 @@ class Segmenter:
         self._min_speech = _ms_to_frames(cfg.min_speech_ms)
         self._min_silence = _ms_to_frames(cfg.min_silence_ms)
         self._max_frames = _ms_to_frames(cfg.max_utterance_ms)
+        self._pause = _ms_to_frames(cfg.pause_ms)
+        self._min_chunk = _ms_to_frames(cfg.min_chunk_ms)
         # Pre-roll buffer: hold the recent past so the utterance includes the audio
         # just before the detected start. Sized to cover preroll + the min_speech we
         # "spend" confirming the start.
@@ -108,6 +116,8 @@ class Segmenter:
         self._silence_run = 0      # consecutive frames < neg_threshold (while in speech)
         self._utterance: list[np.ndarray] = []
         self._utt_start = 0
+        self._chunk_from = 0       # index of the first utterance frame not yet chunked out
+        self._chunk_speech = 0     # speech frames accumulated since the last chunk
         self._preroll.clear()
 
     def push(self, frame: np.ndarray, prob: float) -> VADEvent | None:
@@ -124,6 +134,8 @@ class Segmenter:
                 self.in_speech = True
                 self._silence_run = 0
                 self._utterance = list(self._preroll)   # start with the pre-roll
+                self._chunk_from = 0
+                self._chunk_speech = self._speech_run
                 self._preroll.clear()
                 # Speech really began min_speech frames ago, at the start of the run.
                 self._utt_start = self.position - self._speech_run * FRAME_SAMPLES
@@ -132,6 +144,7 @@ class Segmenter:
 
         # --- In speech: accumulate, watch for the end -------------------------------
         self._utterance.append(frame)
+        self._chunk_speech += prob >= cfg.threshold
         # Hysteresis: silence only counts below neg_threshold, not merely below threshold.
         self._silence_run = self._silence_run + 1 if prob < cfg.neg_threshold else 0
         speech_frames = (self.position - self._utt_start) // FRAME_SAMPLES
@@ -141,10 +154,23 @@ class Segmenter:
             # The turn ended where the trailing silence began, not now.
             end_at = self.position - self._silence_run * FRAME_SAMPLES
             audio = np.concatenate(self._utterance)
+            # The tail = everything not already handed out in a pause chunk.
+            tail = np.concatenate(self._utterance[self._chunk_from:] or [frame[:0]])
             self.in_speech = False
             self._speech_run = self._silence_run = 0
             self._utterance = []
-            return VADEvent(EventType.SPEECH_END, self.position, end_at, audio, forced)
+            return VADEvent(EventType.SPEECH_END, self.position, end_at, audio, tail,
+                            self._chunk_speech, forced)
+
+        # Mid-utterance pause: hand the speech so far to incremental ASR, keep listening.
+        pending = len(self._utterance) - self._chunk_from
+        if self._silence_run == self._pause and pending >= self._min_chunk:
+            chunk = np.concatenate(self._utterance[self._chunk_from:])
+            speech, self._chunk_speech = self._chunk_speech, 0
+            self._chunk_from = len(self._utterance)
+            at = self.position - self._silence_run * FRAME_SAMPLES
+            return VADEvent(EventType.SPEECH_PAUSE, self.position, at, chunk=chunk,
+                            chunk_speech_frames=speech)
         return None
 
 

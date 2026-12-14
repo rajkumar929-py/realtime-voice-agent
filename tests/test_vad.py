@@ -90,6 +90,23 @@ def test_forced_end_at_max_utterance():
     assert end.forced is True
 
 
+def test_mid_utterance_pause_emits_a_chunk():
+    """A short pause (>= pause_ms) once enough audio is pending emits SPEECH_PAUSE with
+    the speech so far, without ending the turn."""
+    cfg = VADConfig(min_speech_ms=64, min_silence_ms=320, pause_ms=64, min_chunk_ms=96,
+                    preroll_ms=0)   # 64ms=2 frames, 320ms=10 frames, 96ms=3 frames
+    seg = Segmenter(cfg)
+    # 5 speech frames (start on frame 1), 2 silence (the pause), then speech resumes.
+    events = drive(seg, [0.9, 0.9, 0.9, 0.9, 0.9, 0.0, 0.0, 0.9, 0.9])
+    kinds = [e.type for e, _ in events]
+    assert EventType.SPEECH_START in kinds
+    assert EventType.SPEECH_PAUSE in kinds
+    assert EventType.SPEECH_END not in kinds          # min_silence (10) never reached
+    pause = next(e for e, _ in events if e.type == EventType.SPEECH_PAUSE)
+    assert pause.chunk is not None and len(pause.chunk) > 0
+    assert pause.chunk_speech_frames > 0
+
+
 def test_silero_model_smoke():
     """Real model: silence scores low, and it always returns a probability in [0,1]."""
     vad = SileroVAD(VADConfig().model_path)

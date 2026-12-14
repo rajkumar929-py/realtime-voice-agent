@@ -11,7 +11,9 @@ the agent always calls them on a worker thread, never on the event loop.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from typing import Protocol
 
 import numpy as np
@@ -70,3 +72,46 @@ def load_asr(cfg: ASRConfig) -> ASRBackend:
     if cfg.backend == "whisper":
         return WhisperASR(cfg.model or "distil-small.en", cfg.device, cfg.device_index)
     raise ValueError(f"unknown ASR backend {cfg.backend!r}")
+
+
+class IncrementalTranscriber:
+    """Transcribes an utterance in chunks, as the VAD hands them over at pauses, instead
+    of waiting for the whole thing at the end. Chunks run strictly in order on one worker
+    thread; the final transcript is the concatenation, so at the true end of speech only
+    the short tail is still being transcribed. This is the main TTFAB win on the ASR side.
+    """
+
+    def __init__(self, backend: ASRBackend, executor: ThreadPoolExecutor):
+        self.backend = backend
+        self.executor = executor
+        self._parts: list[asyncio.Future[str]] = []
+
+    def reset(self) -> None:
+        self._parts = []
+
+    def add_chunk(self, audio: np.ndarray, speech_frames: int) -> asyncio.Future[str] | None:
+        """Start transcribing a chunk now (non-blocking). Chunks with no speech are skipped."""
+        if speech_frames == 0 or len(audio) == 0:
+            return None
+        loop = asyncio.get_running_loop()
+        fut = loop.run_in_executor(self.executor, self.backend.transcribe, audio)
+        self._parts.append(fut)
+        return fut
+
+    def partial(self) -> str:
+        """Text of the chunks that have finished so far (for live captions)."""
+        return " ".join(f.result() for f in self._parts
+                        if f.done() and not f.cancelled() and f.exception() is None)
+
+    async def finish(self, tail: np.ndarray, speech_frames: int) -> str:
+        """Add the final tail and wait for every chunk. Returns the full transcript."""
+        self.add_chunk(tail, speech_frames)
+        parts, self._parts = self._parts, []
+        texts = await asyncio.gather(*parts, return_exceptions=True)
+        out = []
+        for t in texts:
+            if isinstance(t, BaseException):
+                log.error("ASR chunk failed: %r", t)
+            elif t:
+                out.append(t)
+        return " ".join(out)
