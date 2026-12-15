@@ -1,0 +1,16 @@
+.git
+.gitignore
+.venv
+__pycache__
+*.pyc
+.pytest_cache
+models
+data
+recordings
+results
+demo
+report
+docs
+tests
+tools
+*.zip

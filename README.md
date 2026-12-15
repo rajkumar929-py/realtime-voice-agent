@@ -36,13 +36,24 @@ The design is built in four phases, matching the challenge's task breakdown:
 
 ## Quick start
 
+### Docker (one command)
+
+```bash
+docker build -t voice-agent .
+docker run --rm -p 8000:8000 -v "$PWD/models:/app/models" voice-agent
+# open http://localhost:8000  (weights are fetched into models/ on first run)
+```
+
+### Local
+
 ```bash
 # 1. install dependencies (a virtualenv is recommended)
 pip install -r requirements.txt          # runtime
 pip install -r requirements-dev.txt      # + test tooling
 
-# 2. place the model weights under models/ (see server/config.py for names):
-#    silero_vad.onnx, Moonshine (auto), en_US-lessac-medium.onnx (Piper)
+# 2. fetch the model weights into models/ (silero VAD + Piper TTS; Moonshine ASR
+#    auto-downloads on first use). Names are in server/config.py.
+bash scripts/fetch_models.sh
 
 # 3. run the server, then open http://localhost:8000 in a browser
 python -m uvicorn server.app:app --port 8000

@@ -33,7 +33,7 @@ from dataclasses import replace
 
 import numpy as np
 
-from server.config import FRAME_MS, FRAME_SAMPLES, ROOT, ServerConfig
+from server.config import FRAME_MS, FRAME_SAMPLES, ROOT, ServerConfig, load_config
 from server.protocol import Kind, encode
 from server.session import Session
 
@@ -166,7 +166,7 @@ async def barge_trial(cfg: ServerConfig, models, utt: list[bytes],
 
 # --------------------------------------------------------------------------- drivers
 def make_cfg(mode: str) -> ServerConfig:
-    cfg = ServerConfig()
+    cfg = load_config()           # defaults + any VA_* environment overrides
     if mode == "relay":           # no incremental ASR (disable pauses), no speculation
         cfg = replace(cfg, vad=replace(cfg.vad, pause_ms=10 ** 9),
                       agent=replace(cfg.agent, speculative=False))
@@ -185,7 +185,7 @@ def build_models(args):
     pipeline, measured against a real model."""
     from server.agent import Models
 
-    cfg = ServerConfig()
+    cfg = load_config()                              # defaults + any VA_* env overrides
     if args.vlm == "openai":
         cfg = replace(cfg, llm=replace(cfg.llm, backend="openai",
                                        base_url=args.base_url, model=args.model,
